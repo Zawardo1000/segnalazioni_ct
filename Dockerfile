@@ -14,10 +14,15 @@
 # (timbro e' rimasto a 3.14 per questo). Prima di aggiungere una libreria con parti compilate controlla su PyPI che
 # esista per cp315 manylinux aarch64: nell'immagine non c'e' il compilatore.
 # Gira come utente non privilegiato "app" (uid/gid 10001), lo stesso che impone il server.
-FROM python:3.15-slim
+# PYTHON e VINCOLI li passa solo la ricostruzione della domenica sul server (fastapi-update): l'immagine Python
+# con l'impronta e le versioni esatte delle librerie ("nome==versione ...") provate dalla CI della notte (guida
+# §13). Senza, come sempre: l'ultima immagine del tag e le versioni di requirements.lock e requirements.txt.
+ARG PYTHON=python:3.15-slim
+FROM ${PYTHON}
 
 ARG APT_PACKAGES="osm2pgsql osmium-tool"
 ARG PREPARE=""
+ARG VINCOLI=""
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -35,8 +40,9 @@ RUN apt-get update \
 
 COPY requirements.txt requirements.loc[k] /tmp/req/
 RUN python -m venv /opt/venv \
- && if [ -f /tmp/req/requirements.lock ]; then pip install -r /tmp/req/requirements.lock; fi \
- && pip install -r /tmp/req/requirements.txt \
+ && printf '%s\n' $VINCOLI > /tmp/req/vincoli.txt \
+ && if [ -f /tmp/req/requirements.lock ]; then pip install -c /tmp/req/vincoli.txt -r /tmp/req/requirements.lock; fi \
+ && pip install -c /tmp/req/vincoli.txt -r /tmp/req/requirements.txt \
  && pip check \
  && rm -rf /tmp/req \
  && if [ -n "$PREPARE" ]; then sh -c "$PREPARE"; fi

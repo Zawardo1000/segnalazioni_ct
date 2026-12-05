@@ -3,6 +3,10 @@
 # "docker compose run --rm test". Se passano su main, il ramo "produzione" viene spostato su quel commit: il
 # server lo scarica da se' (deploy in pull, GitHub non ha nessun accesso al server). "produzione" lo muove solo
 # questo workflow.
+# Prova settimanale: la domenica alle 01:30 (ora italiana) gli stessi test girano sul ramo produzione con il Python
+# e le librerie più recenti, più pip-audit; il job "verifica" ne scrive l'esito nel ramo "verifica", che il server
+# legge alle 03:30 per ricostruire l'app con le versioni provate (guida §13). A mano: Actions → CI → Run workflow,
+# con "settimanale" (non sposta produzione).
 name: CI
 
 on:
@@ -10,17 +14,25 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      settimanale:
+        description: "Prova settimanale del ramo produzione, come la domenica notte (test, pip-audit, ramo verifica)"
+        type: boolean
+        default: false
   schedule:
-    # il venerdì alle 04:00 UTC: build e test con le librerie nuove (quelle con >= nel lock) e pip-audit
-    # (job librerie), prima della ricostruzione della domenica sul server (guida §13)
-    - cron: "0 4 * * 5"
+    # Prova settimanale (guida §13): la domenica alle 01:30 ora italiana test e pip-audit sul ramo produzione con il
+    # Python e le librerie più recenti; il job "verifica" scrive esito e versioni esatte nel ramo "verifica", che il
+    # server legge alle 03:30 per ricostruire l'app con quelle versioni (fastapi-update)
+    - cron: "30 1 * * 0"
+      timezone: "Europe/Rome"
 
 permissions:
   contents: read
 
 concurrency:
   # un push nuovo annulla il controllo di quello precedente ancora in corso
-  group: ci-${{ github.ref }}
+  # la prova settimanale ha un gruppo suo: non annulla un push in corso e non viene annullata da un push
+  group: ci-${{ github.ref }}${{ (github.event_name == 'schedule' || inputs.settimanale) && '-settimanale' || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -28,39 +40,69 @@ jobs:
     name: Controlli e test (ARM64)
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 20
+    outputs:  # per il job verifica (prova settimanale)
+      commit: ${{ steps.settimanale.outputs.commit }}
+      python: ${{ steps.settimanale.outputs.python }}
+      vincoli: ${{ steps.settimanale.outputs.vincoli }}
+      audit: ${{ steps.settimanale.outputs.audit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          # prova settimanale: il codice in produzione (lo schedule parte sempre dal ramo principale)
+          ref: ${{ (github.event_name == 'schedule' || inputs.settimanale) && 'produzione' || '' }}
           persist-credentials: false
+      - name: Immagine Python con la sua impronta (prova settimanale)
+        id: python
+        if: (github.event_name == 'schedule' || inputs.settimanale)
+        run: |
+          # l'ultima immagine del tag di "ARG PYTHON", fissata con l'impronta: il server userà questa
+          tag=$(sed -n 's/^ARG PYTHON=//p' Dockerfile)
+          impronta=$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest}}' |
+                     python3 -c 'import json, sys; print(json.load(sys.stdin)["digest"])')
+          echo "Python: $tag@$impronta"
+          echo "python=$tag@$impronta" >> "$GITHUB_OUTPUT"
       - name: Immagini (come sul server)
-        run: docker compose build segnalazioni postgres
+        id: immagine
+        env:
+          IMMAGINE_PYTHON: ${{ steps.python.outputs.python }}
+        run: docker compose build ${IMMAGINE_PYTHON:+--build-arg "PYTHON=$IMMAGINE_PYTHON"} segnalazioni postgres
       - name: Ruff e pytest
         run: docker compose run --rm test
       - name: Log di Postgres (solo se qualcosa non va)
         if: failure()
         run: docker compose logs --no-color --tail 100 postgres
-
-  librerie:
-    name: Vulnerabilità note nelle librerie (pip-audit)
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-26.04-arm
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Immagine (come sul server)
-        run: docker compose build segnalazioni
-      - name: pip-audit sulle librerie installate nell'immagine
-        # servizio test: stessa immagine dell'app, /tmp con exec (pip-audit ha parti compilate)
-        run: >-
-          docker compose run --rm --no-deps -T test sh -c
-          'pip install --quiet --target /tmp/audit pip-audit && PYTHONPATH=/tmp/audit python -m pip_audit --progress-spinner off'
+      - name: Versioni provate e pip-audit (prova settimanale)
+        id: settimanale
+        if: always() && steps.immagine.outcome == 'success' && (github.event_name == 'schedule' || inputs.settimanale)
+        env:
+          IMMAGINE_PYTHON: ${{ steps.python.outputs.python }}
+        run: |
+          # versioni esatte delle librerie nell'immagine appena provata e vulnerabilità note (pip-audit; servizio
+          # test: stessa immagine dell'app, /tmp con exec)
+          vincoli=$(docker compose run --rm --no-deps -T test pip freeze | tr -d '\r' | tr '\n' ' ')
+          docker compose run --rm --no-deps -T test sh -c 'pip install --quiet --target /tmp/audit pip-audit &&
+            { PYTHONPATH=/tmp/audit python -m pip_audit --format json --output /tmp/audit.json --progress-spinner off;
+              cat /tmp/audit.json; }' > audit.json || true
+          audit=$(python3 - audit.json <<'EOF'
+          import json, sys
+          try:
+              dati = json.load(open(sys.argv[1]))
+          except (OSError, ValueError):
+              print("errore: pip-audit non ha risposto")
+              sys.exit()
+          vuln = [f"{d['name']} {d['version']} ({', '.join(v['id'] for v in d['vulns'])})"
+                  for d in dati.get("dependencies", []) if d.get("vulns")]
+          print("vulnerabili: " + "; ".join(vuln) if vuln else "ok")
+          EOF
+          )
+          echo "pip-audit: $audit"
+          { echo "commit=$(git rev-parse HEAD)"; echo "python=$IMMAGINE_PYTHON"; echo "vincoli=$vincoli"
+            echo "audit=$audit"; } >> "$GITHUB_OUTPUT"
 
   produzione:
     name: Aggiorna il ramo produzione
     needs: [test]
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && !inputs.settimanale
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 5
     permissions:
@@ -85,3 +127,47 @@ jobs:
             echo "::error::GitHub API: HTTP $code leggendo il ramo produzione"; exit 1
           fi
           echo "produzione -> $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+  verifica:
+    name: Esito della prova settimanale (ramo verifica, letto dal server)
+    needs: [test]
+    if: always() && (github.event_name == 'schedule' || inputs.settimanale)
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Scrive il ramo verifica
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ESITO: ${{ needs.test.result }}
+          COMMIT: ${{ needs.test.outputs.commit }}
+          PYTHON: ${{ needs.test.outputs.python }}
+          VINCOLI: ${{ needs.test.outputs.vincoli }}
+          AUDIT: ${{ needs.test.outputs.audit }}
+        run: |
+          # Un commit solo, riscritto ogni volta: verifica.json con il commit provato, l'esito dei test, l'immagine
+          # Python con l'impronta, le versioni esatte delle librerie e pip-audit. Il server (fastapi-update, domenica
+          # alle 03:30) lo legge con la deploy key e ricostruisce l'app con quelle versioni solo se l'esito è
+          # "success" e il commit è quello installato.
+          lavoro=$(mktemp -d)
+          python3 - "$lavoro/verifica.json" <<'EOF'
+          import datetime, json, os, sys
+          dati = {
+              "commit": os.environ["COMMIT"], "esito": os.environ["ESITO"], "python": os.environ["PYTHON"],
+              "vincoli": os.environ["VINCOLI"].split(), "audit": os.environ["AUDIT"],
+              "data": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+              "esecuzione": "{GITHUB_SERVER_URL}/{GITHUB_REPOSITORY}/actions/runs/{GITHUB_RUN_ID}".format(**os.environ),
+          }
+          with open(sys.argv[1], "w", encoding="utf-8") as f:
+              json.dump(dati, f, ensure_ascii=False, indent=1)
+          EOF
+          cat "$lavoro/verifica.json"
+          git -C "$lavoro" init -q -b verifica
+          git -C "$lavoro" add verifica.json
+          git -C "$lavoro" -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -q -m "Prova settimanale: $ESITO"
+          git -C "$lavoro" push -q -f "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY.git" HEAD:refs/heads/verifica
+          echo "prova settimanale: test $ESITO, pip-audit $AUDIT" >> "$GITHUB_STEP_SUMMARY"
+          # la mail di GitHub se i test non passano o se ci sono vulnerabilità note
+          if [ "$ESITO" != success ] || [ "$AUDIT" != ok ]; then echo "::error::test $ESITO, pip-audit: $AUDIT"; exit 1; fi
