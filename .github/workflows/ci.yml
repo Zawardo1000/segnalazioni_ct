@@ -10,6 +10,10 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    # il venerdì alle 04:00 UTC: build e test con le librerie nuove (quelle con >= nel lock) e pip-audit
+    # (job librerie), prima della ricostruzione della domenica sul server (guida §13)
+    - cron: "0 4 * * 5"
 
 permissions:
   contents: read
@@ -35,6 +39,23 @@ jobs:
       - name: Log di Postgres (solo se qualcosa non va)
         if: failure()
         run: docker compose logs --no-color --tail 100 postgres
+
+  librerie:
+    name: Vulnerabilità note nelle librerie (pip-audit)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Immagine (come sul server)
+        run: docker compose build segnalazioni
+      - name: pip-audit sulle librerie installate nell'immagine
+        # servizio test: stessa immagine dell'app, /tmp con exec (pip-audit ha parti compilate)
+        run: >-
+          docker compose run --rm --no-deps -T test sh -c
+          'pip install --quiet --target /tmp/audit pip-audit && PYTHONPATH=/tmp/audit python -m pip_audit --progress-spinner off'
 
   produzione:
     name: Aggiorna il ramo produzione
