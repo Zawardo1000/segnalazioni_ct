@@ -3,10 +3,11 @@
 # "docker compose run --rm test". Se passano su main, il ramo "produzione" viene spostato su quel commit: il
 # server lo scarica da se' (deploy in pull, GitHub non ha nessun accesso al server). "produzione" lo muove solo
 # questo workflow.
-# Prova settimanale: la domenica alle 01:30 (ora italiana) gli stessi test girano sul ramo produzione con il Python
-# e le librerie più recenti, più pip-audit; il job "verifica" ne scrive l'esito nel ramo "verifica", che il server
-# legge alle 03:30 per ricostruire l'app con le versioni provate (guida §13). A mano: Actions → CI → Run workflow,
-# con "settimanale" (non sposta produzione).
+# Prova settimanale: il sabato alle 12:22 (ora italiana) gli stessi test girano sul ramo produzione con il Python e
+# le librerie più recenti, più pip-audit; il job "verifica" ne scrive l'esito nel ramo "verifica", che il server
+# legge la domenica alle 03:30 per ricostruire l'app con le versioni provate (guida §13). Un push che va in
+# produzione fra sabato alle 12:00 e domenica alle 03:30 avvia anche la prova del suo commit (job produzione).
+# A mano: Actions → CI → Run workflow, con "settimanale" (non sposta produzione).
 name: CI
 
 on:
@@ -16,14 +17,16 @@ on:
   workflow_dispatch:
     inputs:
       settimanale:
-        description: "Prova settimanale del ramo produzione, come la domenica notte (test, pip-audit, ramo verifica)"
+        description: "Prova settimanale del ramo produzione, come quella del sabato (test, pip-audit, ramo verifica)"
         type: boolean
         default: false
   schedule:
-    # Prova settimanale (guida §13): la domenica alle 01:30 ora italiana test e pip-audit sul ramo produzione con il
-    # Python e le librerie più recenti; il job "verifica" scrive esito e versioni esatte nel ramo "verifica", che il
-    # server legge alle 03:30 per ricostruire l'app con quelle versioni (fastapi-update)
-    - cron: "30 1 * * 0"
+    # Prova settimanale (guida §13): il sabato alle 12:22 ora italiana (un minuto diverso per repo fra 12:10 e
+    # 12:24, mai all'inizio dell'ora: GitHub è più carico e le esecuzioni pianificate tardano) test e pip-audit sul
+    # ramo produzione con il Python e le librerie più recenti; il job "verifica" scrive esito e versioni esatte nel
+    # ramo "verifica", che il server legge la domenica alle 03:30 per ricostruire l'app con quelle versioni
+    # (fastapi-update)
+    - cron: "22 12 * * 6"
       timezone: "Europe/Rome"
 
 permissions:
@@ -107,6 +110,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write
+      actions: write  # avvia la prova settimanale di un commit nuovo (ultimo passo)
     steps:
       - name: Sposta produzione su questo commit
         env:
@@ -127,6 +131,26 @@ jobs:
             echo "::error::GitHub API: HTTP $code leggendo il ramo produzione"; exit 1
           fi
           echo "produzione -> $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - name: Prova settimanale anche di questo commit (da sabato alle 12:00 a domenica alle 03:30)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # La prova del sabato ha provato il commit di prima: senza una prova di questo, la domenica alle 03:30 il
+          # server lascerebbe l'app com'è per una settimana (guida §13). Un workflow_dispatch chiesto con il token del
+          # workflow parte (gli altri eventi del token no); una prova settimanale più vecchia ancora in corso si
+          # annulla (concurrency).
+          read -r giorno ora <<<"$(TZ=Europe/Rome date '+%u %H%M')"  # giorno: 6 = sabato, 7 = domenica
+          ora=$((10#$ora))
+          if { [ "$giorno" = 6 ] && [ "$ora" -ge 1200 ]; } || { [ "$giorno" = 7 ] && [ "$ora" -lt 330 ]; }; then
+            if curl -sS --fail-with-body -o /dev/null -X POST -H "Authorization: Bearer $GH_TOKEN" \
+                 -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" \
+                 "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/dispatches" \
+                 -d "{\"ref\":\"$GITHUB_REF_NAME\",\"inputs\":{\"settimanale\":\"true\"}}"; then
+              echo "prova settimanale avviata anche per $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::warning::prova settimanale non avviata: domenica alle 03:30 l'app resterà com'è (rilanciala a mano)"
+            fi
+          fi
 
   verifica:
     name: Esito della prova settimanale (ramo verifica, letto dal server)
